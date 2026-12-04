@@ -1,0 +1,11 @@
+# Netlify shudhu frontend (React/Vite) host kore. Backend alada jaygay (Railway) chalate hobe.
+[build]
+  base = "frontend"
+  command = "npm run build"
+  publish = "dist"
+
+# React Router: /cars, /admin ei shob page refresh korle jate 404 na dey.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

@@ -1,178 +1,185 @@
 import express from "express";
-import multer from "multer";
 import { connectTODatabase } from "../lib/db.js";
-import jwt from "jsonwebtoken";
+import { verifyToken } from "../middleware/verifyToken.js";
+import { carImages, uploadedFiles, removeImages } from "../middleware/upload.js";
+import { OPTIONS, toId, validateCar } from "../lib/validate.js";
+import {
+  CAR_FIELDS,
+  searchCars,
+  getCar,
+  createCar,
+  updateCar,
+  deleteCar,
+  parseIds,
+} from "../lib/carService.js";
 
 const router = express.Router();
 
-// ================= Multer setup =================
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, "uploads/"); // folder to save images
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-    cb(null, uniqueSuffix + "-" + file.originalname);
-  },
+// ================= GET /cars — search, filter, sort, pagination =================
+router.get("/", async (req, res, next) => {
+  try {
+    res.status(200).json(await searchCars(req.query));
+  } catch (err) {
+    next(err);
+  }
 });
 
-const upload = multer({ storage });
-
-// ================= Token verification middleware =================
-const verifyToken = (req, res, next) => {
+// ================= GET /cars/meta — filter er option + brand/body type count =================
+router.get("/meta", async (req, res, next) => {
   try {
-    const token = req.headers["authorization"]?.split(" ")[1];
-    if (!token) return res.status(403).json({ message: "No token provided" });
+    const db = await connectTODatabase();
+    const [brands] = await db.query(
+      `SELECT brand AS name, COUNT(*) AS count FROM cars
+       WHERE sold = FALSE AND brand IS NOT NULL GROUP BY brand ORDER BY count DESC, brand`,
+    );
+    const [bodyTypes] = await db.query(
+      `SELECT body_type AS name, COUNT(*) AS count FROM cars
+       WHERE sold = FALSE AND body_type IS NOT NULL GROUP BY body_type`,
+    );
+    const [locations] = await db.query(
+      `SELECT DISTINCT location AS name FROM cars
+       WHERE sold = FALSE AND location IS NOT NULL ORDER BY location`,
+    );
+    const [[stats]] = await db.query(
+      `SELECT COUNT(*) AS available, MIN(price) AS minPrice, MAX(price) AS maxPrice,
+              MIN(year) AS minYear, MAX(year) AS maxYear
+       FROM cars WHERE sold = FALSE`,
+    );
+    const [[{ sold }]] = await db.query("SELECT COUNT(*) AS sold FROM cars WHERE sold = TRUE");
+    const [[{ users }]] = await db.query("SELECT COUNT(*) AS users FROM users");
 
-    const decoded = jwt.verify(token, process.env.JWT_KEY);
-    req.userId = decoded.id;
-    next();
+    res.status(200).json({
+      options: OPTIONS,
+      brands,
+      bodyTypes,
+      locations: locations.map((l) => l.name),
+      stats: { ...stats, sold, users },
+    });
   } catch (err) {
-    res.status(500).json({ message: "Server error" });
+    next(err);
   }
+});
+
+// ================= POST /cars/add — 1 to 8 images =================
+router.post("/add", verifyToken, carImages, async (req, res, next) => {
+  const filenames = uploadedFiles(req).map((f) => f.filename);
+  const { value, error } = validateCar(req.body);
+  if (error) {
+    await removeImages(filenames);
+    return res.status(400).json({ message: error });
+  }
+  try {
+    const id = await createCar(req.userId, value, filenames);
+    res.status(201).json({ message: "Car posted successfully!", id });
+  } catch (err) {
+    await removeImages(filenames);
+    next(err);
+  }
+});
+
+// ================= GET /cars/user/:userId — a seller's cars =================
+router.get("/user/:userId", async (req, res, next) => {
+  const userId = toId(req.params.userId);
+  if (!userId) return res.status(400).json({ message: "Invalid user id" });
+  try {
+    const db = await connectTODatabase();
+    const [rows] = await db.query(
+      `SELECT ${CAR_FIELDS} FROM cars JOIN users ON cars.user_id = users.id
+       WHERE cars.user_id = ? ORDER BY cars.created_at DESC`,
+      [userId],
+    );
+    res.status(200).json(rows);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ================= GET /cars/buys/me — cars I bought =================
+const getBoughtCars = async (userId) => {
+  const db = await connectTODatabase();
+  const [rows] = await db.query(
+    `SELECT ${CAR_FIELDS}, buys.purchased_at
+     FROM buys
+     JOIN cars ON buys.car_id = cars.id
+     JOIN users ON cars.user_id = users.id
+     WHERE buys.user_id = ?
+     ORDER BY buys.id DESC`,
+    [userId],
+  );
+  return rows;
 };
 
-// ================= POST /cars/add =================
-router.post("/add", verifyToken, upload.single("image"), async (req, res) => {
-  const { name, model, price, description } = req.body;
-  const image = req.file?.filename; // stored filename
-  const userId = req.userId;
-
-  if (!name || !model || !price || !description || !image) {
-    return res.status(400).json({ message: "All fields are required" });
-  }
-
+router.get("/buys/me", verifyToken, async (req, res, next) => {
   try {
-    const db = await connectTODatabase();
-    await db.query(
-      "INSERT INTO cars (user_id, name, model, price, description, image) VALUES (?, ?, ?, ?, ?, ?)",
-      [userId, name, model, price, description, image]
-    );
-    res.status(201).json({ message: "Car posted successfully!" });
+    res.status(200).json(await getBoughtCars(req.userId));
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server error", error: err.message });
+    next(err);
   }
 });
 
-// GET /cars - fetch all cars
-router.get("/", async (req, res) => {
+router.get("/buys/user/:userId", verifyToken, async (req, res, next) => {
+  const userId = toId(req.params.userId);
+  if (!userId) return res.status(400).json({ message: "Invalid user id" });
+  if (userId !== req.userId && req.userRole !== "admin")
+    return res.status(403).json({ message: "You can only view your own purchases" });
   try {
-    const db = await connectTODatabase();
-    const [rows] = await db.query(
-      `SELECT cars.id, cars.name, cars.model, cars.price, cars.description, cars.image, users.username
-   FROM cars
-   JOIN users ON cars.user_id = users.id
-   WHERE cars.sold = FALSE
-   ORDER BY cars.created_at DESC`
-    );
-
-    res.status(200).json(rows);
+    res.status(200).json(await getBoughtCars(userId));
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server error", error: err.message });
+    next(err);
   }
 });
 
-// GET /cars/user/:userId - fetch cars by a specific user
-router.get("/user/:userId", async (req, res) => {
+// ================= POST /cars/buy/:id — bondho =================
+// Ekhon kena hoy shudhu checkout (POST /orders/checkout) diye, payment shoho.
+router.post("/buy/:id", (req, res) =>
+  res.status(410).json({ message: "Please buy through checkout (POST /orders/checkout)" }),
+);
+
+// ================= GET /cars/:id — details + images =================
+router.get("/:id", async (req, res, next) => {
+  const carId = toId(req.params.id);
+  if (!carId) return res.status(400).json({ message: "Invalid car id" });
   try {
-    const db = await connectTODatabase();
-    const [rows] = await db.query(
-      "SELECT * FROM cars WHERE user_id = ? ORDER BY created_at DESC",
-      [req.params.userId]
-    );
-    res.status(200).json(rows);
+    const car = await getCar(carId);
+    if (!car) return res.status(404).json({ message: "Car not found" });
+    res.status(200).json(car);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server error", error: err.message });
+    next(err);
   }
 });
 
-// DELETE /cars/:id - secure delete
-router.delete("/:id", verifyToken, async (req, res) => {
+// ================= PUT /cars/:id — owner edits =================
+router.put("/:id", verifyToken, carImages, async (req, res, next) => {
+  const carId = toId(req.params.id);
+  const newFiles = uploadedFiles(req).map((f) => f.filename);
+  const { value, error } = validateCar(req.body, { partial: true });
+  if (!carId || error) {
+    await removeImages(newFiles);
+    return res.status(400).json({ message: error || "Invalid car id" });
+  }
   try {
-    const db = await connectTODatabase();
-    const carId = req.params.id;
+    await updateCar(carId, req.userId, {
+      value,
+      newFiles,
+      removeIds: parseIds(req.body.removeImageIds),
+    });
+    res.status(200).json({ message: "Car updated successfully" });
+  } catch (err) {
+    await removeImages(newFiles);
+    next(err);
+  }
+});
 
-    // Check if the logged-in user owns the car
-    const [rows] = await db.query("SELECT user_id FROM cars WHERE id = ?", [
-      carId,
-    ]);
-
-    if (rows.length === 0)
-      return res.status(404).json({ message: "Car not found" });
-    if (rows[0].user_id !== req.userId)
-      return res
-        .status(403)
-        .json({ message: "You are not allowed to delete this car" });
-
-    // Delete the car
-    await db.query("DELETE FROM cars WHERE id = ?", [carId]);
+// ================= DELETE /cars/:id — owner deletes =================
+router.delete("/:id", verifyToken, async (req, res, next) => {
+  const carId = toId(req.params.id);
+  if (!carId) return res.status(400).json({ message: "Invalid car id" });
+  try {
+    await deleteCar(carId, req.userId);
     res.status(200).json({ message: "Car deleted successfully" });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server error", error: err.message });
+    next(err);
   }
 });
-
-// Buy a car
-router.post("/buy/:id", verifyToken, async (req, res) => {
-  try {
-    const db = await connectTODatabase();
-    const carId = req.params.id;
-    const userId = req.userId;
-
-    // Check if car exists
-    const [carRows] = await db.query(
-      "SELECT * FROM cars WHERE id = ? AND sold = FALSE",
-      [carId]
-    );
-    if (carRows.length === 0)
-      return res.status(404).json({ message: "Car not found or already sold" });
-
-    // Prevent buying own car
-    if (carRows[0].user_id === userId)
-      return res.status(400).json({ message: "You cannot buy your own car" });
-
-    // Record the buy
-    await db.query("INSERT INTO buys (user_id, car_id) VALUES (?, ?)", [
-      userId,
-      carId,
-    ]);
-
-    // Mark car as sold instead of deleting
-    await db.query("UPDATE cars SET sold = TRUE WHERE id = ?", [carId]);
-
-    res.status(200).json({ message: "Car bought successfully" });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server error", error: err.message });
-  }
-});
-
-// GET /buys/user/:userId - fetch cars bought by user
-router.get("/buys/user/:userId", verifyToken, async (req, res) => {
-  try {
-    const db = await connectTODatabase();
-    const userId = req.params.userId;
-
-    const [rows] = await db.query(
-      `SELECT cars.id, cars.name, cars.model, cars.price, cars.description, cars.image, users.username
-       FROM buys
-       JOIN cars ON buys.car_id = cars.id
-       JOIN users ON cars.user_id = users.id
-       WHERE buys.user_id = ?
-       ORDER BY buys.id DESC`,
-      [userId]
-    );
-
-    res.status(200).json(rows);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: "Server error", error: err.message });
-  }
-});
-
 
 export default router;
